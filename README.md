@@ -57,6 +57,20 @@ skopeo copy docker-daemon:demo/app:latest oci:./my-layout:latest
 ossir push --layout ./my-layout --repo demo/app --tag latest
 ```
 
+`push` 默认会并行上传所有 blob，并显示类似 Docker push 的逐 blob 进度。进度在终端里会刷新同一个面板，不会持续追加刷屏。默认并发度是 `min(blob 数量, 2 * CPU 核心数)`，可以按网络和 OSS 限流情况调整：
+
+```bash
+ossir push --layout ./my-layout --repo demo/app --tag latest --concurrency 8
+```
+
+上传遇到瞬时网络/连接错误会持续重试：1s 后第一次重试，之后按 1.5 倍指数退避，最大间隔 15s，直到成功或进程被取消。
+
+如果只想看最终结果，可以关闭进度输出：
+
+```bash
+ossir push --layout ./my-layout --repo demo/app --tag latest --quiet
+```
+
 如果是新构建镜像，也可以直接用 `docker buildx` 输出 OCI tar，再解包成 layout 目录：
 
 ```bash

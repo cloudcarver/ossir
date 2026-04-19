@@ -4,13 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"runtime"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	digest "github.com/opencontainers/go-digest"
 	ociv1 "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/cloudcarver/ossir/internal/store"
+)
+
+var (
+	publishRetryInitialDelay = time.Second
+	publishRetryMaxDelay     = 15 * time.Second
+	publishRetryMultiplier   = 1.5
 )
 
 type Service struct {
@@ -68,29 +79,9 @@ func (s *Service) PublishLayout(ctx context.Context, params PublishParams) (*Pub
 	}
 	target = blobs[0]
 
-	var uploaded, skipped int
-	for _, descriptor := range blobs {
-		key := s.paths.Blob(descriptor.Digest)
-		data, err := layout.ReadBlob(descriptor.Digest)
-		if err != nil {
-			return nil, fmt.Errorf("read local blob %s: %w", descriptor.Digest, err)
-		}
-
-		err = store.PutBytes(ctx, s.blobs, key, data, store.PutOptions{
-			ContentType: descriptor.MediaType,
-			NoOverwrite: true,
-		})
-		switch {
-		case err == nil:
-			uploaded++
-		case store.IsAlreadyExists(err):
-			if err := s.verifyRemoteBlob(ctx, descriptor); err != nil {
-				return nil, err
-			}
-			skipped++
-		default:
-			return nil, fmt.Errorf("upload blob %s: %w", descriptor.Digest, err)
-		}
+	uploaded, skipped, err := s.uploadBlobs(ctx, layout, blobs, params)
+	if err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -130,6 +121,261 @@ func (s *Service) PublishLayout(ctx context.Context, params PublishParams) (*Pub
 	}
 
 	return result, nil
+}
+
+type blobUploadJob struct {
+	index      int
+	total      int
+	descriptor ociv1.Descriptor
+}
+
+func (s *Service) uploadBlobs(ctx context.Context, layout *LocalLayout, blobs []ociv1.Descriptor, params PublishParams) (int, int, error) {
+	concurrency := publishConcurrency(params.UploadConcurrency, len(blobs))
+	if concurrency == 0 {
+		return 0, 0, nil
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan blobUploadJob)
+	var wg sync.WaitGroup
+	var countsMu sync.Mutex
+	var errMu sync.Mutex
+	var firstErr error
+	var uploaded, skipped int
+
+	setErr := func(err error) {
+		errMu.Lock()
+		defer errMu.Unlock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	getErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return firstErr
+	}
+	report := func(job blobUploadJob, status PublishProgressStatus, bytesCompleted int64, retryAttempt int, retryDelay time.Duration, eventErr error) {
+		if params.Progress == nil {
+			return
+		}
+		countsMu.Lock()
+		u, sk := uploaded, skipped
+		completed := u + sk
+		countsMu.Unlock()
+		event := PublishProgressEvent{
+			Status:         status,
+			Descriptor:     job.descriptor,
+			Index:          job.index,
+			Total:          job.total,
+			Completed:      completed,
+			Uploaded:       u,
+			Skipped:        sk,
+			BytesCompleted: bytesCompleted,
+			BytesTotal:     job.descriptor.Size,
+			RetryAttempt:   retryAttempt,
+			RetryDelay:     retryDelay,
+		}
+		if eventErr != nil {
+			event.Error = eventErr.Error()
+		}
+		params.Progress(event)
+	}
+
+	for range concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+
+				status, err := s.uploadBlob(ctx, layout, job, report)
+				if err != nil {
+					setErr(err)
+					return
+				}
+
+				countsMu.Lock()
+				switch status {
+				case PublishProgressUploaded:
+					uploaded++
+				case PublishProgressSkipped:
+					skipped++
+				}
+				countsMu.Unlock()
+				report(job, status, job.descriptor.Size, 0, 0, nil)
+			}
+		}()
+	}
+
+send:
+	for i, descriptor := range blobs {
+		job := blobUploadJob{
+			index:      i + 1,
+			total:      len(blobs),
+			descriptor: descriptor,
+		}
+		select {
+		case jobs <- job:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if err := getErr(); err != nil {
+		return uploaded, skipped, err
+	}
+	if err := ctx.Err(); err != nil {
+		return uploaded, skipped, err
+	}
+	return uploaded, skipped, nil
+}
+
+func publishConcurrency(requested, total int) int {
+	if total <= 0 {
+		return 0
+	}
+	concurrency := requested
+	if concurrency <= 0 {
+		concurrency = runtime.NumCPU() * 2
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > total {
+		concurrency = total
+	}
+	return concurrency
+}
+
+func (s *Service) uploadBlob(ctx context.Context, layout *LocalLayout, job blobUploadJob, report func(blobUploadJob, PublishProgressStatus, int64, int, time.Duration, error)) (PublishProgressStatus, error) {
+	descriptor := job.descriptor
+	key := s.paths.Blob(descriptor.Digest)
+
+	delay := publishRetryInitialDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	maxDelay := publishRetryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = 15 * time.Second
+	}
+
+	for attempt := 0; ; attempt++ {
+		status, err := s.uploadBlobOnce(ctx, layout, job, key, report)
+		if err == nil {
+			return status, nil
+		}
+		if !isRetryableObjectStoreError(ctx, err) {
+			return "", fmt.Errorf("upload blob %s: %w", descriptor.Digest, err)
+		}
+
+		retryAttempt := attempt + 1
+		report(job, PublishProgressRetrying, 0, retryAttempt, delay, err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+
+		delay = nextPublishRetryDelay(delay, maxDelay)
+	}
+}
+
+func nextPublishRetryDelay(current, maxDelay time.Duration) time.Duration {
+	next := time.Duration(float64(current) * publishRetryMultiplier)
+	if next <= current {
+		next = current + time.Second
+	}
+	if next > maxDelay {
+		return maxDelay
+	}
+	return next
+}
+
+func (s *Service) uploadBlobOnce(ctx context.Context, layout *LocalLayout, job blobUploadJob, key string, report func(blobUploadJob, PublishProgressStatus, int64, int, time.Duration, error)) (PublishProgressStatus, error) {
+	descriptor := job.descriptor
+	file, err := os.Open(layout.BlobPath(descriptor.Digest))
+	if err != nil {
+		return "", fmt.Errorf("open local blob %s: %w", descriptor.Digest, err)
+	}
+	defer file.Close()
+
+	report(job, PublishProgressUploading, 0, 0, 0, nil)
+	reader := &progressReader{
+		reader: file,
+		total:  descriptor.Size,
+		report: func(bytesCompleted int64) {
+			report(job, PublishProgressUploading, bytesCompleted, 0, 0, nil)
+		},
+	}
+
+	err = s.blobs.Put(ctx, key, reader, descriptor.Size, store.PutOptions{
+		ContentType: descriptor.MediaType,
+		NoOverwrite: true,
+	})
+	switch {
+	case err == nil:
+		return PublishProgressUploaded, nil
+	case store.IsAlreadyExists(err):
+		if err := s.verifyRemoteBlob(ctx, descriptor); err != nil {
+			return "", err
+		}
+		return PublishProgressSkipped, nil
+	default:
+		return "", err
+	}
+}
+
+func isRetryableObjectStoreError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, pattern := range []string{
+		"server closed idle connection",
+		"connection reset",
+		"connection refused",
+		"connection aborted",
+		"broken pipe",
+		"timeout",
+		"temporarily unavailable",
+		"temporary",
+	} {
+		if strings.Contains(message, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+type progressReader struct {
+	reader       io.Reader
+	total        int64
+	completed    int64
+	lastReported int64
+	report       func(int64)
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.completed += int64(n)
+		if r.completed == r.total || r.completed-r.lastReported >= 1024*1024 {
+			r.lastReported = r.completed
+			r.report(r.completed)
+		}
+	}
+	return n, err
 }
 
 func (s *Service) ReadManifest(ctx context.Context, repository, reference string) ([]byte, ociv1.Descriptor, error) {

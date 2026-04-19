@@ -3,9 +3,13 @@ package oci
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +19,23 @@ import (
 
 	"github.com/cloudcarver/ossir/internal/store"
 )
+
+type flakyPutStore struct {
+	store.ObjectStore
+	mu       sync.Mutex
+	failures int
+}
+
+func (s *flakyPutStore) Put(ctx context.Context, key string, body io.Reader, size int64, opts store.PutOptions) error {
+	s.mu.Lock()
+	if s.failures > 0 {
+		s.failures--
+		s.mu.Unlock()
+		return fmt.Errorf("server closed idle connection")
+	}
+	s.mu.Unlock()
+	return s.ObjectStore.Put(ctx, key, body, size, opts)
+}
 
 func TestPublishLayoutAndReadManifest(t *testing.T) {
 	t.Parallel()
@@ -90,6 +111,151 @@ func TestPublishLayoutAndReadManifest(t *testing.T) {
 	}
 	if info.Size != layout.layers[0].Size {
 		t.Fatalf("blob size = %d, want %d", info.Size, layout.layers[0].Size)
+	}
+}
+
+func TestPublishLayoutReportsParallelUploadProgress(t *testing.T) {
+	t.Parallel()
+
+	layout := createTestLayout(t)
+	blobStore := store.NewMemoryStore("https://blobs.example.test")
+	metaStore := store.NewMemoryStore("https://meta.example.test")
+	service := NewService(blobStore, metaStore, DefaultPaths(), 5*time.Minute)
+
+	var (
+		mu     sync.Mutex
+		events []PublishProgressEvent
+	)
+	progress := func(event PublishProgressEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+
+	result, err := service.PublishLayout(context.Background(), PublishParams{
+		LayoutPath:        layout.root,
+		Repository:        "example/app",
+		Tag:               "latest",
+		UploadConcurrency: 3,
+		Progress:          progress,
+	})
+	if err != nil {
+		t.Fatalf("PublishLayout() error = %v", err)
+	}
+	if result.UploadedBlobs != 7 {
+		t.Fatalf("UploadedBlobs = %d, want 7", result.UploadedBlobs)
+	}
+
+	uploaded := countProgress(events, PublishProgressUploaded)
+	uploading := countProgress(events, PublishProgressUploading)
+	if uploaded != 7 {
+		t.Fatalf("uploaded progress events = %d, want 7", uploaded)
+	}
+	if uploading == 0 {
+		t.Fatalf("uploading progress events = 0, want > 0")
+	}
+	for _, event := range events {
+		if event.Total != 7 {
+			t.Fatalf("event.Total = %d, want 7", event.Total)
+		}
+	}
+
+	events = nil
+	second, err := service.PublishLayout(context.Background(), PublishParams{
+		LayoutPath:        layout.root,
+		Repository:        "example/app",
+		Tag:               "latest",
+		UploadConcurrency: 3,
+		Progress:          progress,
+	})
+	if err != nil {
+		t.Fatalf("second PublishLayout() error = %v", err)
+	}
+	if second.SkippedBlobs != 7 {
+		t.Fatalf("second SkippedBlobs = %d, want 7", second.SkippedBlobs)
+	}
+	if skipped := countProgress(events, PublishProgressSkipped); skipped != 7 {
+		t.Fatalf("skipped progress events = %d, want 7", skipped)
+	}
+}
+
+func TestPublishLayoutRetriesTransientUploadFailure(t *testing.T) {
+	layout := createTestLayout(t)
+	blobStore := &flakyPutStore{
+		ObjectStore: store.NewMemoryStore("https://blobs.example.test"),
+		failures:    1,
+	}
+	metaStore := store.NewMemoryStore("https://meta.example.test")
+	service := NewService(blobStore, metaStore, DefaultPaths(), 5*time.Minute)
+
+	var (
+		mu     sync.Mutex
+		events []PublishProgressEvent
+	)
+	progress := func(event PublishProgressEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+
+	result, err := service.PublishLayout(context.Background(), PublishParams{
+		LayoutPath:        layout.root,
+		Repository:        "example/app",
+		Tag:               "latest",
+		UploadConcurrency: 1,
+		Progress:          progress,
+	})
+	if err != nil {
+		t.Fatalf("PublishLayout() error = %v", err)
+	}
+	if result.UploadedBlobs != 7 {
+		t.Fatalf("UploadedBlobs = %d, want 7", result.UploadedBlobs)
+	}
+
+	var retry PublishProgressEvent
+	for _, event := range events {
+		if event.Status == PublishProgressRetrying {
+			retry = event
+			break
+		}
+	}
+	if retry.RetryAttempt != 1 {
+		t.Fatalf("RetryAttempt = %d, want 1", retry.RetryAttempt)
+	}
+	if retry.RetryDelay != time.Second {
+		t.Fatalf("RetryDelay = %s, want %s", retry.RetryDelay, time.Second)
+	}
+	if retry.Error == "" {
+		t.Fatalf("retry Error is empty")
+	}
+}
+
+func TestPublishConcurrencyDefaultUsesAllBlobsUpToTwiceCPU(t *testing.T) {
+	t.Parallel()
+
+	maxDefault := runtime.NumCPU() * 2
+	if got := publishConcurrency(0, maxDefault+3); got != maxDefault {
+		t.Fatalf("publishConcurrency(default, total > max) = %d, want %d", got, maxDefault)
+	}
+	if got := publishConcurrency(0, 3); got != 3 {
+		t.Fatalf("publishConcurrency(default, 3) = %d, want 3", got)
+	}
+	if got := publishConcurrency(2, 10); got != 2 {
+		t.Fatalf("publishConcurrency(2, 10) = %d, want 2", got)
+	}
+	if got := publishConcurrency(99, 3); got != 3 {
+		t.Fatalf("publishConcurrency(99, 3) = %d, want 3", got)
+	}
+}
+
+func TestNextPublishRetryDelay(t *testing.T) {
+	t.Parallel()
+
+	if got := nextPublishRetryDelay(time.Second, 15*time.Second); got != 1500*time.Millisecond {
+		t.Fatalf("nextPublishRetryDelay(1s) = %s, want 1.5s", got)
+	}
+	if got := nextPublishRetryDelay(14*time.Second, 15*time.Second); got != 15*time.Second {
+		t.Fatalf("nextPublishRetryDelay(14s) = %s, want 15s", got)
 	}
 }
 
@@ -397,4 +563,14 @@ func collectLayoutDescriptors(t *testing.T, root string) []ociv1.Descriptor {
 		t.Fatalf("Collect() error = %v", err)
 	}
 	return descriptors
+}
+
+func countProgress(events []PublishProgressEvent, status PublishProgressStatus) int {
+	count := 0
+	for _, event := range events {
+		if event.Status == status {
+			count++
+		}
+	}
+	return count
 }

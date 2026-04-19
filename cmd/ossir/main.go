@@ -5,8 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudcarver/ossir/internal/app"
@@ -57,10 +59,15 @@ func runPush(args []string) error {
 	fs.StringVar(&params.SourceRef, "source-ref", "", "source reference in index.json annotations")
 	fs.StringVar(&params.SourceDigest, "source-digest", "", "source descriptor digest from index.json")
 	fs.StringVar(&params.PublishedBy, "published-by", os.Getenv("USER"), "publisher identity recorded in metadata")
+	fs.IntVar(&params.UploadConcurrency, "concurrency", 0, "number of blobs to upload in parallel; default is min(blob count, 2*CPU)")
+	quiet := fs.Bool("quiet", false, "suppress per-blob progress output")
 
 	service, err := newServiceFromFlags(fs, &cfg, args)
 	if err != nil {
 		return err
+	}
+	if !*quiet {
+		params.Progress = newPushProgressPrinter(os.Stderr).Handle
 	}
 
 	result, err := service.PublishLayout(context.Background(), params)
@@ -76,6 +83,180 @@ func runPush(args []string) error {
 		fmt.Printf("warning: %s\n", result.Warning)
 	}
 	return nil
+}
+
+type pushProgressPrinter struct {
+	out           io.Writer
+	refresh       bool
+	mu            sync.Mutex
+	order         []string
+	lines         map[string]progressLine
+	renderedLines int
+	lastRender    time.Time
+}
+
+type progressLine struct {
+	short          string
+	status         oci.PublishProgressStatus
+	bytesCompleted int64
+	bytesTotal     int64
+	retryAttempt   int
+	retryDelay     time.Duration
+	err            string
+	completed      int
+	uploaded       int
+	skipped        int
+	total          int
+}
+
+func newPushProgressPrinter(out io.Writer) *pushProgressPrinter {
+	return &pushProgressPrinter{
+		out:     out,
+		refresh: isTerminal(out),
+		lines:   make(map[string]progressLine),
+	}
+}
+
+func (p *pushProgressPrinter) Handle(event oci.PublishProgressEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	key := event.Descriptor.Digest.String()
+	if _, ok := p.lines[key]; !ok {
+		p.order = append(p.order, key)
+	}
+	line := progressLine{
+		short:          shortDigest(key),
+		status:         event.Status,
+		bytesCompleted: event.BytesCompleted,
+		bytesTotal:     event.BytesTotal,
+		retryAttempt:   event.RetryAttempt,
+		retryDelay:     event.RetryDelay,
+		err:            event.Error,
+		completed:      event.Completed,
+		uploaded:       event.Uploaded,
+		skipped:        event.Skipped,
+		total:          event.Total,
+	}
+	p.lines[key] = line
+
+	if !p.refresh {
+		if event.Status == oci.PublishProgressUploading && event.BytesCompleted > 0 && event.BytesCompleted < event.BytesTotal && time.Since(p.lastRender) < 500*time.Millisecond {
+			return
+		}
+		fmt.Fprintf(p.out, "%s (%d/%d done)\n", formatProgressLine(line), event.Completed, event.Total)
+		p.lastRender = time.Now()
+		return
+	}
+
+	now := time.Now()
+	if event.Status == oci.PublishProgressUploading && event.BytesCompleted > 0 && event.BytesCompleted < event.BytesTotal && now.Sub(p.lastRender) < 250*time.Millisecond {
+		return
+	}
+	p.render()
+	p.lastRender = now
+}
+
+func (p *pushProgressPrinter) render() {
+	lines := p.snapshotLines()
+	if p.refresh && p.renderedLines > 0 {
+		fmt.Fprintf(p.out, "\x1b[%dA\x1b[J", p.renderedLines)
+	}
+	for _, line := range lines {
+		fmt.Fprintln(p.out, line)
+	}
+	p.renderedLines = len(lines)
+}
+
+func (p *pushProgressPrinter) snapshotLines() []string {
+	completed, uploaded, skipped, total := 0, 0, 0, 0
+	for _, line := range p.lines {
+		if line.completed > completed {
+			completed = line.completed
+			uploaded = line.uploaded
+			skipped = line.skipped
+			total = line.total
+		}
+	}
+	if total == 0 {
+		for _, line := range p.lines {
+			total = line.total
+			break
+		}
+	}
+
+	out := []string{fmt.Sprintf("pushing blobs: %d/%d done, uploaded=%d skipped=%d", completed, total, uploaded, skipped)}
+	for _, key := range p.order {
+		line := p.lines[key]
+		out = append(out, formatProgressLine(line))
+	}
+	return out
+}
+
+func formatProgressLine(line progressLine) string {
+	switch line.status {
+	case oci.PublishProgressUploaded:
+		return fmt.Sprintf("%s: pushed %s", line.short, formatBytes(line.bytesTotal))
+	case oci.PublishProgressSkipped:
+		return fmt.Sprintf("%s: already exists", line.short)
+	case oci.PublishProgressRetrying:
+		return fmt.Sprintf("%s: retrying attempt=%d next=%s error=%s", line.short, line.retryAttempt, formatDuration(line.retryDelay), compactError(line.err))
+	default:
+		if line.bytesTotal > 0 {
+			return fmt.Sprintf("%s: pushing %s/%s", line.short, formatBytes(line.bytesCompleted), formatBytes(line.bytesTotal))
+		}
+		return fmt.Sprintf("%s: pushing", line.short)
+	}
+}
+
+func isTerminal(out io.Writer) bool {
+	file, ok := out.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func shortDigest(dgst string) string {
+	encoded := dgst
+	if i := strings.IndexByte(dgst, ':'); i >= 0 {
+		encoded = dgst[i+1:]
+	}
+	if len(encoded) > 12 {
+		return encoded[:12]
+	}
+	return encoded
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	value := float64(n)
+	for _, suffix := range []string{"KiB", "MiB", "GiB", "TiB"} {
+		value /= unit
+		if value < unit {
+			return fmt.Sprintf("%.1f %s", value, suffix)
+		}
+	}
+	return fmt.Sprintf("%.1f PiB", value/unit)
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return d.String()
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func compactError(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if len(value) > 96 {
+		return value[:93] + "..."
+	}
+	return value
 }
 
 func runDeleteTag(args []string) error {

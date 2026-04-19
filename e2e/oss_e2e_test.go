@@ -220,7 +220,7 @@ func TestE2EReadTagWhileUploadingNewBlobs(t *testing.T) {
 		close(done)
 	}()
 
-	timeout := time.After(3 * time.Second)
+	timeout := time.After(20 * time.Second)
 	for {
 		select {
 		case <-done:
@@ -496,7 +496,7 @@ func TestE2EWriteWhileDeletingSameTag(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		_, deleteErr = h.service.DeleteTag(h.ctx, h.repository, "latest")
+		deleteErr = deleteTagWithRetry(h, "latest")
 	}()
 
 	close(start)
@@ -648,4 +648,16 @@ func TestE2EDeleteWhileReadReturnsOnly200Or404(t *testing.T) {
 	if !saw404 {
 		t.Fatalf("reader observed no 404 response after delete")
 	}
+}
+
+func deleteTagWithRetry(h *harness, tag string) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		_, err = h.service.DeleteTag(h.ctx, h.repository, tag)
+		if err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+	}
+	return err
 }

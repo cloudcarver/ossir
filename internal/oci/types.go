@@ -29,12 +29,14 @@ type TagsIndex struct {
 }
 
 type PublishParams struct {
-	LayoutPath   string
-	Repository   string
-	Tag          string
-	SourceRef    string
-	SourceDigest string
-	PublishedBy  string
+	LayoutPath        string
+	Repository        string
+	Tag               string
+	SourceRef         string
+	SourceDigest      string
+	PublishedBy       string
+	UploadConcurrency int
+	Progress          PublishProgressFunc
 }
 
 type PublishResult struct {
@@ -45,6 +47,32 @@ type PublishResult struct {
 	UploadedBlobs int
 	SkippedBlobs  int
 	Warning       string
+}
+
+type PublishProgressFunc func(PublishProgressEvent)
+
+type PublishProgressStatus string
+
+const (
+	PublishProgressUploading PublishProgressStatus = "uploading"
+	PublishProgressRetrying  PublishProgressStatus = "retrying"
+	PublishProgressUploaded  PublishProgressStatus = "uploaded"
+	PublishProgressSkipped   PublishProgressStatus = "skipped"
+)
+
+type PublishProgressEvent struct {
+	Status         PublishProgressStatus
+	Descriptor     ociv1.Descriptor
+	Index          int
+	Total          int
+	Completed      int
+	Uploaded       int
+	Skipped        int
+	BytesCompleted int64
+	BytesTotal     int64
+	RetryAttempt   int
+	RetryDelay     time.Duration
+	Error          string
 }
 
 type DeleteTagResult struct {

@@ -111,9 +111,10 @@ oci/repos/<repo>/meta/tags-index.json
 1. 打开本地 OCI image layout。
 2. 选择顶层 descriptor。
 3. 递归收集 index/manifest/config/layer 所有依赖 blob。
-4. 逐个上传到对象存储的 digest key。
+4. 按配置的并发度上传到对象存储的 digest key。
    - 使用 forbid-overwrite 语义，避免内容被覆盖。
    - 已存在时只做校验复用。
+   - 瞬时网络/连接错误持续退避重试，避免长上传被 OSS 空闲连接或临时抖动打断。
 5. 写入新的 `revision.json`。
 6. 覆盖写 `current.json`，让新版本对 pull 可见。
 7. 删除 `tags-index.json`，让列表缓存失效。
