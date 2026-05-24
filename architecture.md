@@ -158,7 +158,7 @@ oci/repos/<repo>/meta/tags-index.json
 - 大文件下载不穿过 FC。
 - 读取成本和吞吐压力落在 OSS 上，而不是服务实例上。
 
-因此这套架构要求 `OSSIR_OSS_ENDPOINT` 使用公网 OSS endpoint。否则客户端跟随重定向后可能无法访问 blob。
+公网 pull 路径应让 `OSSIR_OSS_ENDPOINT` 使用公网 OSS endpoint。部署时也可以设置 `OSSIR_OSS_INTERNAL_ENDPOINT`，此时 `internal.*` 域名下的标准 `/v2/...` 会使用内网 OSS endpoint 生成 blob signed URL。跟随该重定向的客户端必须能访问对应地域的 OSS 内网地址。
 
 ## 6. 删除与 GC
 

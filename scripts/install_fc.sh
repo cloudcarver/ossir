@@ -124,6 +124,7 @@ TRIGGER_CONFIG_JSON="$(
 ENV_JSON="$(
   jq -cn \
     --arg endpoint "${OSSIR_OSS_ENDPOINT:-}" \
+    --arg internalEndpoint "${OSSIR_OSS_INTERNAL_ENDPOINT:-}" \
     --arg region "${OSSIR_OSS_REGION:-}" \
     --arg authVersion "${OSSIR_OSS_AUTH_VERSION:-}" \
     --arg accessKeyID "${OSSIR_OSS_ACCESS_KEY_ID:-}" \
@@ -136,6 +137,7 @@ ENV_JSON="$(
     --arg blobURLTTL "${OSSIR_BLOB_URL_TTL:-}" \
     '{
       OSSIR_OSS_ENDPOINT: $endpoint,
+      OSSIR_OSS_INTERNAL_ENDPOINT: $internalEndpoint,
       OSSIR_OSS_REGION: $region,
       OSSIR_OSS_AUTH_VERSION: $authVersion,
       OSSIR_OSS_ACCESS_KEY_ID: $accessKeyID,

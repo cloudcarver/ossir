@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,17 +15,28 @@ import (
 )
 
 type Handler struct {
-	service *oci.Service
+	service         *oci.Service
+	internalService *oci.Service
 }
 
 func NewHandler(service *oci.Service) *Handler {
 	return &Handler{service: service}
 }
 
+func NewHandlerWithInternal(service, internalService *oci.Service) *Handler {
+	return &Handler{service: service, internalService: internalService}
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 
-	switch r.URL.Path {
+	service := h.service
+	path := r.URL.Path
+	if h.internalService != nil && isInternalHost(r.Host) {
+		service = h.internalService
+	}
+
+	switch path {
 	case "/v2", "/v2/":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			h.writeError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "method not allowed", r.Method)
@@ -34,31 +46,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !strings.HasPrefix(r.URL.Path, "/v2/") {
+	if !strings.HasPrefix(path, "/v2/") {
 		http.NotFound(w, r)
 		return
 	}
 
-	resource := strings.TrimPrefix(r.URL.Path, "/v2/")
+	resource := strings.TrimPrefix(path, "/v2/")
 	if name, reference, ok := splitResource(resource, "/manifests/"); ok {
-		h.handleManifest(w, r, name, reference)
+		h.handleManifest(w, r, service, name, reference)
 		return
 	}
 	if name, reference, ok := splitResource(resource, "/blobs/"); ok {
-		h.handleBlob(w, r, name, reference)
+		h.handleBlob(w, r, service, name, reference)
 		return
 	}
 
-	h.writeError(w, http.StatusNotFound, "UNSUPPORTED", "unsupported registry route", r.URL.Path)
+	h.writeError(w, http.StatusNotFound, "UNSUPPORTED", "unsupported registry route", path)
 }
 
-func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, repository, reference string) {
+func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, service *oci.Service, repository, reference string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		h.writeError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "method not allowed", r.Method)
 		return
 	}
 
-	data, descriptor, err := h.service.ReadManifest(r.Context(), repository, reference)
+	data, descriptor, err := service.ReadManifest(r.Context(), repository, reference)
 	if err != nil {
 		if store.IsNotFound(err) {
 			h.writeError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown", reference)
@@ -77,7 +89,7 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, reposit
 	}
 }
 
-func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request, repository, reference string) {
+func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request, service *oci.Service, repository, reference string) {
 	if err := oci.ValidateRepository(repository); err != nil {
 		h.writeError(w, http.StatusBadRequest, "NAME_INVALID", "invalid repository name", repository)
 		return
@@ -94,7 +106,7 @@ func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request, repository,
 	}
 
 	if r.Method == http.MethodHead {
-		info, err := h.service.HeadBlob(r.Context(), dgst)
+		info, err := service.HeadBlob(r.Context(), dgst)
 		if err != nil {
 			if store.IsNotFound(err) {
 				h.writeError(w, http.StatusNotFound, "BLOB_UNKNOWN", "blob unknown to registry", reference)
@@ -112,7 +124,7 @@ func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request, repository,
 		return
 	}
 
-	location, err := h.service.BlobRedirectURL(r.Context(), dgst)
+	location, err := service.BlobRedirectURL(r.Context(), dgst)
 	if err != nil {
 		if store.IsNotFound(err) {
 			h.writeError(w, http.StatusNotFound, "BLOB_UNKNOWN", "blob unknown to registry", reference)
@@ -161,6 +173,15 @@ func splitResource(resource, needle string) (string, string, bool) {
 		return "", "", false
 	}
 	return name, reference, true
+}
+
+func isInternalHost(host string) bool {
+	hostname := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		hostname = parsedHost
+	}
+	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".")
+	return strings.HasPrefix(hostname, "internal.")
 }
 
 func HandleFCHTTP(handler http.Handler) func(context.Context, http.ResponseWriter, *http.Request) error {

@@ -25,7 +25,8 @@ OSSIR 是一个基于阿里云对象存储的无服务镜像仓库。提供标�
 
 需要的环境变量：
 
-- `OSSIR_OSS_ENDPOINT` 建议使用公网 endpoint，因为 blob 下载是 307 跳转到 signed URL。
+- `OSSIR_OSS_ENDPOINT` OSS endpoint。FC pull 默认用它生成 blob 的 307 signed URL。
+- `OSSIR_OSS_INTERNAL_ENDPOINT` 可选；部署 FC 时设置后，`internal.*` 域名下的标准 `/v2/...` 会用它生成内网 OSS signed URL。
 - `OSSIR_OSS_ACCESS_KEY_ID`
 - `OSSIR_OSS_ACCESS_KEY_SECRET`
 - `OSSIR_OSS_BLOBS_BUCKET`
@@ -115,6 +116,8 @@ ossir gc --grace-period 24h
 
 ```bash
 export OSSIR_OSS_ENDPOINT=https://oss-cn-guangzhou.aliyuncs.com
+# 可选：启用 internal.* 域名内网 blob redirect
+# export OSSIR_OSS_INTERNAL_ENDPOINT=https://your-blobs-bucket.oss-cn-guangzhou-internal.aliyuncs.com
 export OSSIR_OSS_REGION=cn-guangzhou
 export OSSIR_OSS_AUTH_VERSION=v4
 export OSSIR_OSS_ACCESS_KEY_ID=...
@@ -156,6 +159,10 @@ make install
   - 默认 `60`
 - `FC_PORT`
   - 默认 `8080`
+- `OSSIR_OSS_INTERNAL_ENDPOINT`
+  - 可选。设置后 `internal.*` 域名下的 `/v2/...` 会使用该 endpoint 生成 blob redirect URL。
+  - 可以填 service endpoint，例如 `https://oss-cn-shenzhen-internal.aliyuncs.com`。
+  - 也可以填 bucket endpoint，例如 `https://brazosd-ossir.oss-cn-shenzhen-internal.aliyuncs.com`，服务会自动规范化为 SDK 需要的 service endpoint。
 
 部署成功后，脚本会打印 HTTP trigger URL。直接访问：
 
@@ -164,6 +171,8 @@ curl https://<your-trigger>.fcapp.run/v2/
 ```
 
 如果返回 `200`，说明 pull API 已经可用。
+
+如果启用了 `OSSIR_OSS_INTERNAL_ENDPOINT`，把 `internal.<your-registry-domain>` 作为 FC 自定义域名绑定到同一个服务后，请求标准 `/v2/...` 时会 307 跳转到内网 OSS signed URL。跟随跳转的客户端也必须能访问对应地域的 OSS 内网 endpoint。
 
 注意：
 

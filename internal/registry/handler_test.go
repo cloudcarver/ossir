@@ -3,10 +3,13 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +28,10 @@ func TestRegistryHandlerPullPaths(t *testing.T) {
 	blobStore := store.NewMemoryStore("https://blobs.example.test")
 	metaStore := store.NewMemoryStore("https://meta.example.test")
 	service := oci.NewService(blobStore, metaStore, oci.DefaultPaths(), 5*time.Minute)
+	internalService := oci.NewService(signedURLStore{
+		ObjectStore: blobStore,
+		baseURL:     "https://internal-blobs.example.test",
+	}, metaStore, oci.DefaultPaths(), 5*time.Minute)
 
 	if _, err := service.PublishLayout(context.Background(), oci.PublishParams{
 		LayoutPath: layout.root,
@@ -34,7 +41,7 @@ func TestRegistryHandlerPullPaths(t *testing.T) {
 		t.Fatalf("PublishLayout() error = %v", err)
 	}
 
-	handler := NewHandler(service)
+	handler := NewHandlerWithInternal(service, internalService)
 
 	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
 	rec := httptest.NewRecorder()
@@ -79,8 +86,35 @@ func TestRegistryHandlerPullPaths(t *testing.T) {
 	if rec.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("GET blob status = %d, want 307", rec.Code)
 	}
-	if got := rec.Header().Get("Location"); got == "" {
-		t.Fatalf("GET blob Location header is empty")
+	if got := rec.Header().Get("Location"); !strings.HasPrefix(got, "https://blobs.example.test/") {
+		t.Fatalf("GET blob Location = %s, want public blob host", got)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.Host = "internal.registry.example.test"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET internal host /v2/ status = %d, want 200", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/v2/example/app/blobs/"+layout.layer.Digest.String(), nil)
+	req.Host = "internal.registry.example.test"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("GET internal blob status = %d, want 307", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); !strings.HasPrefix(got, "https://internal-blobs.example.test/") {
+		t.Fatalf("GET internal blob Location = %s, want internal blob host", got)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/internal/v2/", nil)
+	req.Host = "internal.registry.example.test"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /internal/v2/ status = %d, want 404", rec.Code)
 	}
 }
 
@@ -147,6 +181,18 @@ func writeBlob(t *testing.T, root, mediaType string, data []byte) ociv1.Descript
 		Digest:    dgst,
 		Size:      int64(len(data)),
 	}
+}
+
+type signedURLStore struct {
+	store.ObjectStore
+	baseURL string
+}
+
+func (s signedURLStore) SignedGetURL(_ context.Context, key string, expiry time.Duration) (string, error) {
+	if expiry <= 0 {
+		expiry = 15 * time.Minute
+	}
+	return fmt.Sprintf("%s/%s?expires=%d", strings.TrimRight(s.baseURL, "/"), url.PathEscape(key), time.Now().UTC().Add(expiry).Unix()), nil
 }
 
 func mustJSON(t *testing.T, value any) []byte {
