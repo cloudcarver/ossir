@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -245,6 +247,91 @@ func TestPublishConcurrencyDefaultUsesAllBlobsUpToTwiceCPU(t *testing.T) {
 	}
 	if got := publishConcurrency(99, 3); got != 3 {
 		t.Fatalf("publishConcurrency(99, 3) = %d, want 3", got)
+	}
+}
+
+func TestProgressReaderPreservesSeekability(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("seekable upload payload")
+	var reports []int64
+	reader := &progressReader{
+		reader: bytes.NewReader(payload),
+		total:  int64(len(payload)),
+		report: func(completed int64) {
+			reports = append(reports, completed)
+		},
+	}
+
+	if position, err := reader.Seek(0, io.SeekEnd); err != nil || position != int64(len(payload)) {
+		t.Fatalf("Seek(end) = %d, %v, want %d, nil", position, err, len(payload))
+	}
+	if position, err := reader.Seek(0, io.SeekStart); err != nil || position != 0 {
+		t.Fatalf("Seek(start) = %d, %v, want 0, nil", position, err)
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("ReadAll() = %q, want %q", got, payload)
+	}
+	if !slices.Equal(reports, []int64{int64(len(payload))}) {
+		t.Fatalf("progress reports = %v, want [%d]", reports, len(payload))
+	}
+}
+
+func TestCollectStreamsLargeLayer(t *testing.T) {
+	const (
+		layerSize           = int64(64 * 1024 * 1024)
+		maxCollectHeapAlloc = uint64(16 * 1024 * 1024)
+	)
+
+	root := createLargeLayerLayout(t, layerSize)
+	layout, err := OpenLayout(root)
+	if err != nil {
+		t.Fatalf("OpenLayout() error = %v", err)
+	}
+	target, err := layout.SelectDescriptor("", "latest", "")
+	if err != nil {
+		t.Fatalf("SelectDescriptor() error = %v", err)
+	}
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	descriptors, err := layout.Collect(target)
+	if err != nil {
+		t.Fatalf("Collect() error = %v", err)
+	}
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	if len(descriptors) != 3 {
+		t.Fatalf("Collect() descriptors = %d, want manifest, config, and layer", len(descriptors))
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxCollectHeapAlloc {
+		t.Fatalf("Collect() allocated %d bytes for a %d-byte layer, want at most %d", allocated, layerSize, maxCollectHeapAlloc)
+	}
+}
+
+func TestCollectRejectsCorruptedStreamedLayer(t *testing.T) {
+	layoutFixture := createTestLayout(t)
+	layer := layoutFixture.layers[0]
+	if err := os.WriteFile(filepath.Join(layoutFixture.root, "blobs", layer.Digest.Algorithm().String(), layer.Digest.Encoded()), []byte("corrupted layer"), 0o644); err != nil {
+		t.Fatalf("corrupt layer: %v", err)
+	}
+
+	layout, err := OpenLayout(layoutFixture.root)
+	if err != nil {
+		t.Fatalf("OpenLayout() error = %v", err)
+	}
+	target, err := layout.SelectDescriptor("", "release", "")
+	if err != nil {
+		t.Fatalf("SelectDescriptor() error = %v", err)
+	}
+	if _, err := layout.Collect(target); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("Collect() error = %v, want digest mismatch", err)
 	}
 }
 
@@ -490,6 +577,69 @@ func createTestLayout(t *testing.T) testLayout {
 		indexDescriptor: indexDescriptor,
 		layers:          []ociv1.Descriptor{layerA, layerB},
 	}
+}
+
+func createLargeLayerLayout(t *testing.T, layerSize int64) string {
+	t.Helper()
+
+	root := t.TempDir()
+	mkdirAll(t, filepath.Join(root, "blobs", "sha256"))
+	writeJSONFile(t, filepath.Join(root, ociv1.ImageLayoutFile), map[string]string{
+		"imageLayoutVersion": ociv1.ImageLayoutVersion,
+	})
+
+	layer := writeSparseBlob(t, root, ociv1.MediaTypeImageLayer, layerSize)
+	config := writeBlob(t, root, ociv1.MediaTypeImageConfig, mustJSON(t, map[string]any{
+		"architecture": "amd64",
+		"os":           "linux",
+	}))
+	manifest := writeBlob(t, root, ociv1.MediaTypeImageManifest, mustJSON(t, ociv1.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ociv1.MediaTypeImageManifest,
+		Config:    config,
+		Layers:    []ociv1.Descriptor{layer},
+	}))
+	writeJSONFile(t, filepath.Join(root, ociv1.ImageIndexFile), ociv1.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		Manifests: []ociv1.Descriptor{annotateRef(manifest, "latest")},
+	})
+	return root
+}
+
+func writeSparseBlob(t *testing.T, root, mediaType string, size int64) ociv1.Descriptor {
+	t.Helper()
+
+	temporary, err := os.CreateTemp(root, "large-blob-")
+	if err != nil {
+		t.Fatalf("CreateTemp() error = %v", err)
+	}
+	if err := temporary.Truncate(size); err != nil {
+		if closeErr := temporary.Close(); closeErr != nil {
+			t.Fatalf("Truncate(%d) error = %v; close error = %v", size, err, closeErr)
+		}
+		t.Fatalf("Truncate(%d) error = %v", size, err)
+	}
+	if _, err := temporary.Seek(0, io.SeekStart); err != nil {
+		if closeErr := temporary.Close(); closeErr != nil {
+			t.Fatalf("Seek(large blob) error = %v; close error = %v", err, closeErr)
+		}
+		t.Fatalf("Seek(large blob) error = %v", err)
+	}
+	dgst, digestErr := digest.FromReader(temporary)
+	closeErr := temporary.Close()
+	if digestErr != nil {
+		t.Fatalf("hash large blob: %v", digestErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close large blob: %v", closeErr)
+	}
+
+	blobPath := filepath.Join(root, "blobs", dgst.Algorithm().String(), dgst.Encoded())
+	mkdirAll(t, filepath.Dir(blobPath))
+	if err := os.Rename(temporary.Name(), blobPath); err != nil {
+		t.Fatalf("move large blob into layout: %v", err)
+	}
+	return ociv1.Descriptor{MediaType: mediaType, Digest: dgst, Size: size}
 }
 
 func writeBlob(t *testing.T, root, mediaType string, data []byte) ociv1.Descriptor {

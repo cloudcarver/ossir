@@ -359,7 +359,7 @@ func isRetryableObjectStoreError(ctx context.Context, err error) bool {
 }
 
 type progressReader struct {
-	reader       io.Reader
+	reader       io.ReadSeeker
 	total        int64
 	completed    int64
 	lastReported int64
@@ -377,6 +377,18 @@ func (r *progressReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+func (r *progressReader) Seek(offset int64, whence int) (int64, error) {
+	position, err := r.reader.Seek(offset, whence)
+	if err != nil {
+		return position, err
+	}
+	r.completed = position
+	r.lastReported = position
+	return position, nil
+}
+
+var _ io.ReadSeeker = (*progressReader)(nil)
 
 func (s *Service) ReadManifest(ctx context.Context, repository, reference string) ([]byte, ociv1.Descriptor, error) {
 	if err := ValidateRepository(repository); err != nil {

@@ -58,6 +58,8 @@ skopeo copy docker-daemon:demo/app:latest oci:./my-layout:latest
 ossir push --layout ./my-layout --repo demo/app --tag latest
 ```
 
+发布前会校验所有 blob 的 digest 和大小。manifest/index 需要解析 JSON；config 和 layer 则直接从文件流式校验，上传 reader 保留 seek 能力，因此内存占用不会随大 layer 线性增长。
+
 `push` 默认会并行上传所有 blob，并显示类似 Docker push 的逐 blob 进度。进度在终端里会刷新同一个面板，不会持续追加刷屏。默认并发度是 `min(blob 数量, 2 * CPU 核心数)`，可以按网络和 OSS 限流情况调整：
 
 ```bash

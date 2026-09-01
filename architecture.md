@@ -111,6 +111,8 @@ oci/repos/<repo>/meta/tags-index.json
 1. 打开本地 OCI image layout。
 2. 选择顶层 descriptor。
 3. 递归收集 index/manifest/config/layer 所有依赖 blob。
+   - index/manifest 读取并解析 JSON；
+   - config/layer 从文件流式计算 digest 和核对大小，不把完整 blob 读入内存。
 4. 按配置的并发度上传到对象存储的 digest key。
    - 使用 forbid-overwrite 语义，避免内容被覆盖。
    - 已存在时只做校验复用。

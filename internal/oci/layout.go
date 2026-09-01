@@ -100,12 +100,20 @@ func (l *LocalLayout) Collect(root ociv1.Descriptor) ([]ociv1.Descriptor, error)
 			return nil
 		}
 
-		data, err := l.ReadBlob(desc.Digest)
-		if err != nil {
-			return fmt.Errorf("read blob %s: %w", desc.Digest, err)
+		var (
+			data       []byte
+			normalized ociv1.Descriptor
+			err        error
+		)
+		if desc.MediaType == "" || isIndexMediaType(desc.MediaType) || isManifestMediaType(desc.MediaType) {
+			data, err = l.ReadBlob(desc.Digest)
+			if err != nil {
+				return fmt.Errorf("read blob %s: %w", desc.Digest, err)
+			}
+			normalized, err = normalizeDescriptor(desc, data)
+		} else {
+			normalized, err = normalizeFileDescriptor(desc, l.BlobPath(desc.Digest))
 		}
-
-		normalized, err := normalizeDescriptor(desc, data)
 		if err != nil {
 			return err
 		}
@@ -200,6 +208,37 @@ func normalizeDescriptor(desc ociv1.Descriptor, data []byte) (ociv1.Descriptor, 
 		desc.MediaType = mediaType
 	}
 
+	return desc, nil
+}
+
+func normalizeFileDescriptor(desc ociv1.Descriptor, path string) (ociv1.Descriptor, error) {
+	if desc.Digest == "" {
+		return ociv1.Descriptor{}, fmt.Errorf("descriptor digest is required")
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return ociv1.Descriptor{}, fmt.Errorf("read blob %s: %w", desc.Digest, err)
+	}
+	actual, readErr := digest.FromReader(file)
+	info, statErr := file.Stat()
+	closeErr := file.Close()
+	if readErr != nil {
+		return ociv1.Descriptor{}, fmt.Errorf("read blob %s: %w", desc.Digest, readErr)
+	}
+	if statErr != nil {
+		return ociv1.Descriptor{}, fmt.Errorf("stat blob %s: %w", desc.Digest, statErr)
+	}
+	if closeErr != nil {
+		return ociv1.Descriptor{}, fmt.Errorf("close blob %s: %w", desc.Digest, closeErr)
+	}
+	if actual != desc.Digest {
+		return ociv1.Descriptor{}, fmt.Errorf("blob %s digest mismatch: computed %s", desc.Digest, actual)
+	}
+	if desc.Size != 0 && desc.Size != info.Size() {
+		return ociv1.Descriptor{}, fmt.Errorf("blob %s size mismatch: descriptor=%d actual=%d", desc.Digest, desc.Size, info.Size())
+	}
+	desc.Size = info.Size()
 	return desc, nil
 }
 
