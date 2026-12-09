@@ -386,13 +386,21 @@ func bindStoreFlags(fs *flag.FlagSet, cfg *app.Config) {
 	fs.StringVar(&cfg.Endpoint, "endpoint", cfg.Endpoint, "OSS endpoint")
 	fs.StringVar(&cfg.Region, "region", cfg.Region, "OSS region for v4 signing")
 	fs.StringVar(&cfg.AuthVersion, "auth-version", cfg.AuthVersion, "OSS auth version: v1, v2, or v4")
-	fs.StringVar(&cfg.AccessKeyID, "access-key-id", cfg.AccessKeyID, "OSS access key id")
-	fs.StringVar(&cfg.AccessKeySecret, "access-key-secret", cfg.AccessKeySecret, "OSS access key secret")
-	fs.StringVar(&cfg.SecurityToken, "security-token", cfg.SecurityToken, "OSS security token")
+	bindCredentialFlag(fs, &cfg.AccessKeyID, "access-key-id", "OSS access key ID (defaults to $OSSIR_OSS_ACCESS_KEY_ID)")
+	bindCredentialFlag(fs, &cfg.AccessKeySecret, "access-key-secret", "OSS access key secret (defaults to $OSSIR_OSS_ACCESS_KEY_SECRET)")
+	bindCredentialFlag(fs, &cfg.SecurityToken, "security-token", "OSS security token (defaults to $OSSIR_OSS_SECURITY_TOKEN)")
 	fs.StringVar(&cfg.BlobsBucket, "blobs-bucket", cfg.BlobsBucket, "OSS bucket for immutable blobs")
 	fs.StringVar(&cfg.MetaBucket, "meta-bucket", cfg.MetaBucket, "OSS bucket for mutable metadata")
 	fs.StringVar(&cfg.BlobPrefix, "blob-prefix", cfg.BlobPrefix, "blob object prefix")
 	fs.StringVar(&cfg.RepoPrefix, "repo-prefix", cfg.RepoPrefix, "repository metadata prefix")
+}
+
+func bindCredentialFlag(fs *flag.FlagSet, dst *string, name, usage string) {
+	// Register only a setter so the flag's printable default never contains a credential.
+	fs.Func(name, usage, func(value string) error {
+		*dst = value
+		return nil
+	})
 }
 
 func usage() error {
